@@ -12,18 +12,20 @@ class Settings(BaseSettings):
     queue_backend: Literal["rq", "background"] = "rq"
     upload_dir: str = "data/uploads"
     max_upload_mb: int = 25  # Whisper APIs accept up to 25 MB
-    root_path: str = ""  # "/api" when served behind the web container's /api proxy (makes /api/docs work)
 
     # LLM: any OpenAI-compatible API (Gemini by default). "fake" runs without a key (for tests).
     llm_provider: Literal["openai_compatible", "fake"] = "openai_compatible"
     llm_api_key: str = ""
     llm_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
-    chat_model: str = "gemini-2.5-flash"
+    chat_model: str = "gemini-3.1-flash-lite"
+    # Comma-separated models tried in order when the chat model is overloaded, rate-limited, unreachable or retired.
+    chat_fallback_models: str = ""
     embed_model: str = "gemini-embedding-001"
     embed_dim: int = 768
     llm_max_retries: int = 4
-    price_input_per_m: float = 0.30
-    price_output_per_m: float = 2.50
+    llm_timeout_seconds: float = 90  # per request; a hung call is retried instead of blocking a run for minutes
+    price_input_per_m: float = 0.25  # USD per 1M tokens (Gemini 3.1 Flash-Lite)
+    price_output_per_m: float = 1.50
 
     # Speech-to-text (Whisper). Groq's free tier by default; OpenAI works too.
     stt_api_key: str = ""
@@ -34,6 +36,11 @@ class Settings(BaseSettings):
     agent_max_steps: int = 8
     timezone: str = "Asia/Kolkata"
     process_max_retries: int = 3
+
+    # Daily limits on agent runs (new meetings and "run again"), so a public demo can't use up the LLM quota.
+    # 0 = no limit.
+    max_runs_per_user_per_day: int = 20
+    max_runs_per_day: int = 200
 
     # Auth
     jwt_secret: str = ""
@@ -50,6 +57,11 @@ class Settings(BaseSettings):
     # Webhooks (e.g. a meeting tool posting transcripts). Empty = webhook disabled.
     webhook_secret: str = ""
     webhook_tolerance_seconds: int = 300
+
+    @property
+    def chat_models(self) -> list[str]:
+        """The chat model, then its fallbacks."""
+        return [self.chat_model, *(m.strip() for m in self.chat_fallback_models.split(",") if m.strip())]
 
     def cost_usd(self, prompt_tokens: int, completion_tokens: int) -> float:
         return round(

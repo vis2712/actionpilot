@@ -48,7 +48,7 @@ export default function Login({ onLogin }: { onLogin: (email: string) => void })
           <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} required autoComplete="email" />
         </label>
         <label>
-          Password {mode === "register" && <span className="muted">(8+ characters)</span>}
+          <span>Password {mode === "register" && <span className="muted">(8+ characters)</span>}</span>
           <input
             type="password"
             value={password}

@@ -56,14 +56,14 @@ api = Api()
 @mcp.tool()
 async def search_meetings(query: str, limit: int = 5) -> list[dict]:
     """Search summaries and transcripts of past meetings. Returns matching excerpts with meeting title and date."""
-    hits = await api.request("GET", "/search", params={"q": query, "k": limit})
+    hits = await api.request("GET", "/search", params={"q": query, "k": max(1, min(limit, 20))})
     return [{k: h[k] for k in ("meeting_id", "title", "meeting_date", "kind", "content")} for h in hits]
 
 
 @mcp.tool()
 async def list_meetings(limit: int = 10) -> list[dict]:
     """List recent meetings with their processing status and number of tasks."""
-    rows = await api.request("GET", "/meetings", params={"limit": limit})
+    rows = await api.request("GET", "/meetings", params={"limit": max(1, min(limit, 200))})
     return [{k: m[k] for k in ("id", "title", "meeting_date", "status", "task_count", "email_status")} for m in rows]
 
 

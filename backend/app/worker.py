@@ -43,7 +43,16 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     asyncio.run(db.create_schema())
     worker_class = SimpleWorker if sys.platform == "darwin" else Worker  # macOS can't fork safely
-    worker = worker_class([QUEUE_NAME], connection=Redis.from_url(settings.redis_url))
+    worker = worker_class(
+        [QUEUE_NAME],
+        connection=Redis.from_url(settings.redis_url),
+        # The scheduler (delayed retries and reminders) only starts if no other scheduler holds its lock in Redis.
+        # After a redeploy the old scheduler's lock can outlive it by up to a minute, and by default the worker
+        # tries again only every 10 minutes (between 7-minute waits for jobs), so retries and reminders would stall
+        # that long. Check every minute instead.
+        maintenance_interval=60,
+        worker_ttl=75,  # the wait for a job is worker_ttl - 15 seconds, and maintenance runs between waits
+    )
     log.info("Worker listening on queue %r (%s)", QUEUE_NAME, worker_class.__name__)
     worker.work(with_scheduler=True)  # the scheduler runs delayed retries and scheduled reminders
 

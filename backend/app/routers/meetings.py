@@ -6,15 +6,17 @@ from pathlib import PurePath
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile, status
-from pydantic import BaseModel, EmailStr, Field
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile, status
+from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 
-from app import storage
+from app import llm, storage
 from app.agent.runner import thread_config
 from app.auth import current_user
 from app.config import settings
 from app.db import get_checkpointer, get_pool
 from app.jobs import enqueue_advance
+from app.quota import claim_run
 from app.transcripts import clean_transcript, decode_text, kind_of
 
 router = APIRouter(prefix="/meetings", tags=["meetings"])
@@ -22,15 +24,25 @@ User = Annotated[str, Depends(current_user)]
 
 _EMAIL = re.compile(r"^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$")
 MIN_TRANSCRIPT_CHARS = 20
+# While a run is in one of these states, it can't be started again.
+BUSY = ("queued", "transcribing", "analyzing", "retrying", "sending", "finishing")
+
+
+def normalize_emails(items: list[str]) -> list[str]:
+    """Lower-cases and de-duplicates addresses. Raises ValueError naming any that aren't valid. The participant list
+    and the approver's edited "To" use this same rule, so a draft addressed to participants can always be approved."""
+    emails = [x.strip().lower() for x in items if x and x.strip()]
+    if bad := [e for e in emails if not _EMAIL.match(e)]:
+        raise ValueError(f"Not valid email addresses: {', '.join(bad[:5])}")
+    return list(dict.fromkeys(emails))
 
 
 def parse_participants(raw: str | list[str] | None) -> list[str]:
     items = raw if isinstance(raw, list) else re.split(r"[,;\s]+", raw or "")
-    emails = [x.strip().lower() for x in items if x and x.strip()]
-    bad = [e for e in emails if not _EMAIL.match(e)]
-    if bad:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"Not valid email addresses: {', '.join(bad[:5])}")
-    return list(dict.fromkeys(emails))[:50]
+    try:
+        return normalize_emails(items)[:50]
+    except ValueError as e:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from None
 
 
 async def create_meeting(
@@ -88,6 +100,7 @@ async def upload_meeting(
     meeting_id = uuid4()
     filename = content_type = key = None
     text: str | None = None
+    audio: bytes | None = None
 
     if file is not None and file.filename:
         filename = PurePath(file.filename).name
@@ -97,6 +110,13 @@ async def upload_meeting(
                 status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
                 "Upload a transcript (.txt, .md, .vtt, .srt) or a recording (.mp3, .m4a, .wav, .webm, .ogg, .mp4)",
             )
+        if kind == "audio" and not llm.stt_available():
+            # Say so now, instead of queueing a run that can only fail.
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
+                "This server can't transcribe recordings (speech-to-text isn't set up). "
+                "Upload a text transcript (.txt, .md, .vtt, .srt) or paste one instead.",
+            )
         data = await file.read(settings.max_upload_mb * 1024 * 1024 + 1)
         if len(data) > settings.max_upload_mb * 1024 * 1024:
             raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, f"File is larger than {settings.max_upload_mb} MB")
@@ -104,8 +124,7 @@ async def upload_meeting(
         if kind == "text":
             text = clean_transcript(decode_text(data), filename)
         else:
-            key = f"{user_id}/{meeting_id}{PurePath(filename).suffix.lower()}"
-            await storage.save(key, data)
+            audio = data
     elif transcript:
         text = transcript.strip()
     else:
@@ -113,6 +132,11 @@ async def upload_meeting(
 
     if text is not None and len(text) < MIN_TRANSCRIPT_CHARS:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The transcript is too short")
+
+    await claim_run(user_id, meeting_id)  # 429 if a daily limit is reached
+    if audio is not None and filename:
+        key = f"{user_id}/{meeting_id}{PurePath(filename).suffix.lower()}"
+        await storage.save(key, audio)
 
     default_title = PurePath(filename).stem.replace("_", " ") if filename else f"Meeting on {when.isoformat()}"
     meeting = await create_meeting(
@@ -131,14 +155,14 @@ async def upload_meeting(
 
 
 @router.get("")
-async def list_meetings(user_id: User, limit: int = 50):
+async def list_meetings(user_id: User, limit: Annotated[int, Query(ge=1, le=200)] = 50):
     async with get_pool().connection() as conn:
         cur = await conn.execute(
             """SELECT m.id, m.title, m.meeting_date, m.status, m.source, m.error, m.created_at, m.processing_ms,
                       (SELECT count(*) FROM tasks t WHERE t.meeting_id = m.id) AS task_count,
                       (SELECT status FROM emails e WHERE e.meeting_id = m.id) AS email_status
                FROM meetings m WHERE m.owner_id = %s ORDER BY m.created_at DESC LIMIT %s""",
-            (user_id, min(limit, 200)),
+            (user_id, limit),
         )
         return await cur.fetchall()
 
@@ -181,9 +205,26 @@ async def get_meeting(meeting_id: UUID, user_id: User):
 
 class ApprovalRequest(BaseModel):
     action: Literal["approve", "reject"]
-    to: list[EmailStr] | None = Field(default=None, max_length=50)
+    to: list[str] | None = Field(default=None, max_length=50)
     subject: str | None = Field(default=None, max_length=200)
     body: str | None = Field(default=None, max_length=20_000)
+
+    @field_validator("to")
+    @classmethod
+    def _valid_recipients(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        try:
+            return normalize_emails(value)
+        except ValueError as e:
+            raise PydanticCustomError("email", "{message}", {"message": str(e)}) from None
+
+    @model_validator(mode="after")
+    def _has_recipient(self) -> "ApprovalRequest":
+        # An empty list must not fall back to the drafted recipients: the person removed them on purpose.
+        if self.action == "approve" and self.to is not None and not self.to:
+            raise PydanticCustomError("recipients", "Add at least one recipient")
+        return self
 
 
 @router.post("/{meeting_id}/approval", status_code=status.HTTP_202_ACCEPTED)
@@ -205,7 +246,7 @@ async def approve_email(meeting_id: UUID, body: ApprovalRequest, user_id: User, 
                           recipients = COALESCE(%s, recipients), subject = COALESCE(%s, subject),
                           body = COALESCE(%s, body)
                    WHERE meeting_id = %s""",
-                ([str(e).lower() for e in body.to] if body.to else None, body.subject, body.body, meeting_id),
+                (body.to, body.subject, body.body, meeting_id),
             )
         else:
             await conn.execute(
@@ -230,18 +271,24 @@ async def retry_meeting(meeting_id: UUID, user_id: User, background: BackgroundT
 @router.post("/{meeting_id}/reprocess", status_code=status.HTTP_202_ACCEPTED)
 async def reprocess_meeting(meeting_id: UUID, user_id: User, background: BackgroundTasks):
     """Runs the whole agent again from scratch (new notes, tasks and draft)."""
-    async with get_pool().connection() as conn, conn.transaction():
+    busy = HTTPException(status.HTTP_409_CONFLICT, "The meeting is being processed right now")
+    async with get_pool().connection() as conn:
         m = await _owned(conn, meeting_id, user_id)
-        if m["status"] in ("queued", "transcribing", "analyzing", "sending", "finishing"):
-            raise HTTPException(status.HTTP_409_CONFLICT, "The meeting is being processed right now")
-        for table in ("tasks", "emails", "chunks"):
-            await conn.execute(f"DELETE FROM {table} WHERE meeting_id = %s", (meeting_id,))
-        await conn.execute(
+    if m["status"] in BUSY:
+        raise busy
+    await claim_run(user_id, meeting_id)  # 429 if a daily limit is reached
+    async with get_pool().connection() as conn, conn.transaction():
+        # Conditional update, like the approval: only one request can start the new run, even on a double click.
+        cur = await conn.execute(
             """UPDATE meetings SET status = 'queued', error = NULL, run_no = run_no + 1, summary = NULL,
                       decisions = '[]', notes = NULL, usage = '{}', processing_ms = NULL, updated_at = now()
-               WHERE id = %s""",
-            (meeting_id,),
+               WHERE id = %s AND status <> ALL(%s) RETURNING id""",
+            (meeting_id, list(BUSY)),
         )
+        if await cur.fetchone() is None:
+            raise busy
+        for table in ("tasks", "emails", "chunks"):
+            await conn.execute(f"DELETE FROM {table} WHERE meeting_id = %s", (meeting_id,))
     await enqueue_advance(str(meeting_id), background)
     return {"id": meeting_id, "status": "queued"}
 

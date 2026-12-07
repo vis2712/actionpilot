@@ -21,6 +21,16 @@ export default function MeetingDetail({ id, onDeleted }: { id: string; onDeleted
       setError(errText(e));
     }
   };
+  // The approval box shows its own errors, next to its buttons (the page's error box is far above them).
+  const decide = async (decision: Decision): Promise<string | null> => {
+    try {
+      await api.approve(id, decision);
+      load();
+      return null;
+    } catch (e) {
+      return errText(e);
+    }
+  };
 
   if (!m) return error ? <ErrorBox error={error} /> : <p className="muted">Loading…</p>;
 
@@ -50,15 +60,12 @@ export default function MeetingDetail({ id, onDeleted }: { id: string; onDeleted
               Run again
             </button>
           )}
-          <button
-            className="btn ghost small danger"
-            onClick={act(async () => {
+          <DeleteButton
+            onConfirm={act(async () => {
               await api.deleteMeeting(id);
               onDeleted();
             })}
-          >
-            Delete
-          </button>
+          />
         </div>
       </section>
 
@@ -71,7 +78,7 @@ export default function MeetingDetail({ id, onDeleted }: { id: string; onDeleted
       )}
 
       {m.status === "awaiting_approval" && m.email && (
-        <Approval email={m.email} onDecide={(body) => act(() => api.approve(id, body))()} />
+        <Approval email={m.email} onDecide={decide} />
       )}
 
       <div className="grid-2">
@@ -133,18 +140,42 @@ export default function MeetingDetail({ id, onDeleted }: { id: string; onDeleted
   );
 }
 
-function Approval({ email, onDecide }: { email: Email; onDecide: (b: Parameters<typeof api.approve>[1]) => void }) {
+/** Two clicks to delete (no browser dialog): the first arms the button for a few seconds. */
+function DeleteButton({ onConfirm }: { onConfirm: () => void }) {
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    if (!armed) return;
+    const t = window.setTimeout(() => setArmed(false), 4000);
+    return () => window.clearTimeout(t);
+  }, [armed]);
+  return (
+    <button className="btn ghost small danger" onClick={() => (armed ? onConfirm() : setArmed(true))}>
+      {armed ? "Click again to delete" : "Delete"}
+    </button>
+  );
+}
+
+type Decision = Parameters<typeof api.approve>[1];
+
+function Approval({ email, onDecide }: { email: Email; onDecide: (b: Decision) => Promise<string | null> }) {
   const [to, setTo] = useState(email.recipients.join(", "));
   const [subject, setSubject] = useState(email.subject);
   const [body, setBody] = useState(email.body);
   const [busy, setBusy] = useState(false);
-  const decide = (action: "approve" | "reject") => {
+  const [problem, setProblem] = useState<string | null>(null);
+  const decide = async (action: "approve" | "reject") => {
+    const recipients = to.split(/[,;\s]+/).filter(Boolean);
+    if (action === "approve" && recipients.length === 0) {
+      setProblem("Add at least one recipient.");
+      return;
+    }
+    setProblem(null);
     setBusy(true);
-    onDecide(
-      action === "approve"
-        ? { action, to: to.split(/[,;\s]+/).filter(Boolean), subject, body }
-        : { action },
-    );
+    const failed = await onDecide(action === "approve" ? { action, to: recipients, subject, body } : { action });
+    if (failed) {
+      setProblem(failed); // e.g. a mistyped address: fix it and try again
+      setBusy(false);
+    }
   };
   return (
     <section className="card approval">
@@ -169,6 +200,7 @@ function Approval({ email, onDecide }: { email: Email; onDecide: (b: Parameters<
         Body
         <textarea rows={12} value={body} onChange={(e) => setBody(e.target.value)} />
       </label>
+      <ErrorBox error={problem} />
       <div className="row">
         <button className="btn primary" disabled={busy} onClick={() => decide("approve")}>
           Approve & send

@@ -4,6 +4,8 @@ Two pools: `pool` for the app (dict rows, pgvector registered) and `checkpoint_p
 checkpointer, which needs autocommit connections.
 """
 
+import asyncio
+
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from pgvector.psycopg import register_vector_async
 from psycopg import AsyncConnection
@@ -110,7 +112,19 @@ CREATE TABLE IF NOT EXISTS run_steps (
     created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS run_steps_meeting_idx ON run_steps (meeting_id, id);
+
+-- One row per agent run started by a user (kept when the meeting is deleted), for the daily limits.
+CREATE TABLE IF NOT EXISTS agent_runs (
+    id         bigserial PRIMARY KEY,
+    owner_id   uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    meeting_id uuid,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS agent_runs_created_idx ON agent_runs (created_at);
 """
+
+# Any constant: the key of the Postgres advisory lock that serializes schema setup.
+SCHEMA_LOCK_KEY = 4_172_026
 
 pool: AsyncConnectionPool | None = None
 checkpoint_pool: AsyncConnectionPool | None = None
@@ -121,10 +135,29 @@ async def _configure(conn: AsyncConnection) -> None:
 
 
 async def create_schema() -> None:
+    """Creates the tables if they don't exist. The API and the worker both run this when they start, at the same
+    moment on a fresh database, and concurrent CREATE ... IF NOT EXISTS statements can still collide in Postgres
+    (duplicate key errors), so they take turns under an advisory lock.
+
+    The lock is polled with pg_try_advisory_lock() instead of waited for with pg_advisory_lock(). A session blocked
+    inside a statement holds a snapshot, and LangGraph's setup runs CREATE INDEX CONCURRENTLY, which waits for every
+    older snapshot to end: the waiter would wait for the lock holder, and the holder for the waiter, forever."""
     async with await AsyncConnection.connect(settings.database_url, autocommit=True) as conn:
-        await conn.execute(SCHEMA.format(dim=settings.embed_dim))
-    async with AsyncPostgresSaver.from_conn_string(settings.database_url) as saver:
-        await saver.setup()  # LangGraph's own checkpoint tables
+        # Another process holds the lock, so there's nothing in this process to wait on: poll.
+        while not await _try_schema_lock(conn):  # noqa: ASYNC110
+            await asyncio.sleep(0.25)
+        try:
+            await conn.execute(SCHEMA.format(dim=settings.embed_dim))
+            async with AsyncPostgresSaver.from_conn_string(settings.database_url) as saver:
+                await saver.setup()  # LangGraph's own checkpoint tables
+        finally:
+            await conn.execute("SELECT pg_advisory_unlock(%s)", (SCHEMA_LOCK_KEY,))
+
+
+async def _try_schema_lock(conn: AsyncConnection) -> bool:
+    cur = await conn.execute("SELECT pg_try_advisory_lock(%s)", (SCHEMA_LOCK_KEY,))
+    row = await cur.fetchone()
+    return bool(row and row[0])
 
 
 async def open_pool() -> None:
