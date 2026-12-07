@@ -13,8 +13,12 @@ User = Annotated[str, Depends(current_user)]
 
 
 @router.get("/search")
-async def search(user_id: User, q: Annotated[str, Query(min_length=2, max_length=500)], k: int = 8):
-    return await search_meetings(user_id, q, k=min(k, 20))
+async def search(
+    user_id: User,
+    q: Annotated[str, Query(min_length=2, max_length=500)],
+    k: Annotated[int, Query(ge=1, le=20)] = 8,
+):
+    return await search_meetings(user_id, q, k=k)
 
 
 @router.get("/stats")

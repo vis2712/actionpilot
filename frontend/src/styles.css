@@ -452,6 +452,9 @@ textarea {
 .table-wrap {
   overflow-x: auto;
 }
+.table-wrap table {
+  min-width: 640px; /* on phones the table scrolls sideways instead of squeezing every column */
+}
 table {
   width: 100%;
   border-collapse: collapse;
@@ -601,8 +604,11 @@ tr.done td:nth-child(2) {
   }
   .topbar nav {
     order: 3;
-    width: 100%;
+    flex: 1 1 100%; /* its own row (flex: 1 alone would keep it squeezed on the first row) */
     overflow-x: auto;
+  }
+  .user {
+    margin-left: auto;
   }
   .user .muted {
     display: none;

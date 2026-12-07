@@ -1,5 +1,6 @@
 """The main story: transcript in → notes, tasks, reminders, email draft → human approval → sent."""
 
+from app.config import settings
 from tests.helpers import MEETING_DATE, create_meeting, new_user
 
 
@@ -59,6 +60,35 @@ def test_approve_with_edits_sends_email(client):
     assert again.status_code == 409
 
 
+def test_approval_with_bad_recipients_can_be_corrected(client):
+    headers, _ = new_user(client)
+    m = create_meeting(client, headers)
+    url = f"/meetings/{m['id']}/approval"
+
+    empty = client.post(url, headers=headers, json={"action": "approve", "to": []})
+    assert empty.status_code == 422 and "at least one recipient" in empty.text  # not "send to the draft's list"
+    typo = client.post(url, headers=headers, json={"action": "approve", "to": ["karan@example"]})
+    assert typo.status_code == 422 and "karan@example" in typo.text
+
+    # nothing was consumed by the failed attempts: the person fixes the address and approves
+    assert client.get(f"/meetings/{m['id']}", headers=headers).json()["status"] == "awaiting_approval"
+    ok = client.post(url, headers=headers, json={"action": "approve", "to": ["Karan@Example.com", "karan@example.com"]})
+    assert ok.status_code == 202
+    assert client.get(f"/meetings/{m['id']}", headers=headers).json()["email"]["recipients"] == ["karan@example.com"]
+
+
+def test_any_participant_address_can_be_approved(client):
+    """Participants and the approver's "To" use one validation rule. (.test/.local addresses used to pass the first
+    and fail the second, so such a draft could never be approved.)"""
+    headers, _ = new_user(client)
+    m = create_meeting(client, headers, participants="sam@team.test, ops@corp.local")
+    to = m["email"]["recipients"]
+    assert "sam@team.test" in to and "ops@corp.local" in to
+    r = client.post(f"/meetings/{m['id']}/approval", headers=headers, json={"action": "approve", "to": to})
+    assert r.status_code == 202, r.text
+    assert client.get(f"/meetings/{m['id']}", headers=headers).json()["email"]["status"] == "sent"
+
+
 def test_reject_does_not_send(client):
     headers, _ = new_user(client)
     m = create_meeting(client, headers)
@@ -111,6 +141,18 @@ def test_upload_validation(client):
         data={"transcript": "Host: a long enough transcript here.", "participants": "nope"},
     )
     assert bad_people.status_code == 422
+    for path in ("/meetings?limit=0", "/tasks?limit=-1", "/search?q=pricing&k=0"):
+        assert client.get(path, headers=headers).status_code == 422, path
+
+
+def test_recordings_are_refused_at_once_without_speech_to_text(client, monkeypatch):
+    """Without an STT key a recording can only fail, so it's refused at upload instead of retried for minutes."""
+    headers, _ = new_user(client)
+    monkeypatch.setattr(settings, "llm_provider", "openai_compatible")  # not the fake (which stands in for STT)
+    monkeypatch.setattr(settings, "stt_api_key", "")
+    r = client.post("/meetings", headers=headers, files={"file": ("call.mp3", b"ID3 fake audio", "audio/mpeg")})
+    assert r.status_code == 422 and "can't transcribe" in r.json()["detail"]
+    assert client.get("/meetings", headers=headers).json() == []
 
 
 def test_tasks_api_and_reminder_cancel(client):
@@ -124,6 +166,13 @@ def test_tasks_api_and_reminder_cancel(client):
 
     open_tasks = client.get("/tasks", headers=headers, params={"status": "open"}).json()
     assert {t["assignee"] for t in open_tasks} == {"Rahul", "Ananya"}
+
+    every = client.get("/tasks", headers=headers, params={"status": "all"}).json()
+    assert [t["status"] for t in every] == ["open", "open", "done"]  # finished work goes to the bottom
+
+    # re-opening brings back the reminder (it isn't due yet)
+    r = client.patch(f"/tasks/{priya['id']}", headers=headers, json={"status": "open"})
+    assert r.json()["reminder_status"] == "scheduled"
 
     created = client.post("/tasks", headers=headers, json={"title": "Order snacks", "priority": "low"})
     assert created.status_code == 201 and created.json()["meeting_id"] is None

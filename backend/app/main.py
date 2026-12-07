@@ -38,12 +38,13 @@ async def lifespan(_: FastAPI):
     await db.close_db()
 
 
+# Behind the web container the API lives under /api. That prefix is set on the server (UVICORN_ROOT_PATH=/api in
+# docker-compose.yml), not here, so /api/docs and the OpenAPI "servers" entry point at the right place.
 app = FastAPI(
     title="ActionPilot",
     description="Meeting transcripts in; tasks, reminders and human-approved follow-up emails out.",
     version="0.1.0",
     lifespan=lifespan,
-    root_path=settings.root_path,
 )
 for r in (auth_router, meetings_router, tasks_router, insights_router, webhooks_router):
     app.include_router(r)

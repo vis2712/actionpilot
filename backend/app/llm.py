@@ -7,16 +7,21 @@ including the agent loop, can run in tests and demos without an API key.
 import asyncio
 import hashlib
 import json
+import logging
 import re
 from datetime import date, datetime, time, timedelta
-from typing import Literal
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import numpy as np
+import openai
 from openai import AsyncOpenAI
+from openai.types.chat import ChatCompletion
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from app.config import settings
+
+log = logging.getLogger("app.llm")
 
 EMBED_BATCH = 64
 MAX_TRANSCRIPT_CHARS = 120_000
@@ -81,9 +86,40 @@ def _client(kind: Literal["llm", "stt"]) -> AsyncOpenAI:
             if kind == "llm"
             else (settings.stt_api_key, settings.stt_base_url)
         )
-        cached = (loop, AsyncOpenAI(api_key=key or "missing", base_url=url, max_retries=settings.llm_max_retries))
+        client = AsyncOpenAI(
+            api_key=key or "missing",
+            base_url=url,
+            max_retries=settings.llm_max_retries,
+            timeout=settings.llm_timeout_seconds,  # the SDK default is 10 minutes per request
+        )
+        cached = (loop, client)
         _clients[kind] = cached
     return cached[1]
+
+
+# "This model can't answer right now": overloaded (503 and other 5xx), rate-limited (429), timed out or unreachable,
+# or retired (404: Google stops serving old models to new keys). Another model may well answer.
+_TRY_NEXT_MODEL = (openai.InternalServerError, openai.RateLimitError, openai.APIConnectionError, openai.NotFoundError)
+
+
+async def _chat(**kwargs: Any) -> ChatCompletion:
+    """A chat completion from the chat model, or, if it can't answer (see _TRY_NEXT_MODEL), from each fallback model
+    in turn. All but the last model get one SDK retry instead of llm_max_retries, so a busy model is skipped within
+    seconds. Gemini accepts tool-call history (thought signatures included) written by another Gemini model, so a
+    switch mid-run is safe."""
+    models = settings.chat_models
+    client = _client("llm")
+    for i, model in enumerate(models):
+        last = i == len(models) - 1
+        try:
+            return await (client if last else client.with_options(max_retries=1)).chat.completions.create(
+                model=model, **kwargs
+            )
+        except _TRY_NEXT_MODEL as e:
+            if last:
+                raise
+            log.warning("%s can't answer (%s); trying %s", model, type(e).__name__, models[i + 1])
+    raise AssertionError("unreachable")
 
 
 # ---------- embeddings ----------
@@ -114,6 +150,11 @@ async def embed(texts: list[str]) -> list[np.ndarray]:
 
 class TranscriptionNotConfigured(RuntimeError):
     pass
+
+
+def stt_available() -> bool:
+    """True if recordings can be transcribed (an STT key is set, or the fake provider stands in for it)."""
+    return bool(settings.stt_api_key) or settings.llm_provider == "fake"
 
 
 async def transcribe(data: bytes, filename: str) -> str:
@@ -169,9 +210,7 @@ async def extract_notes(title: str, meeting_date: date, transcript: str, usage: 
         },
     ]
     for attempt in range(2):  # one repair round if the JSON doesn't match the schema
-        resp = await _client("llm").chat.completions.create(
-            model=settings.chat_model, temperature=0, messages=messages, response_format={"type": "json_object"}
-        )
+        resp = await _chat(temperature=0, messages=messages, response_format={"type": "json_object"})
         usage.add(resp.usage)
         raw = resp.choices[0].message.content or ""
         try:
@@ -201,9 +240,7 @@ async def agent_step(messages: list[dict], tools: list[dict], usage: Usage, fake
     if settings.llm_provider == "fake":
         usage.llm_calls += 1
         return _fake_agent_step(messages, fake_context)
-    resp = await _client("llm").chat.completions.create(
-        model=settings.chat_model, temperature=0, messages=messages, tools=tools, tool_choice="auto"
-    )
+    resp = await _chat(temperature=0, messages=messages, tools=tools, tool_choice="auto")
     usage.add(resp.usage)
     # model_dump keeps provider extras (e.g. Gemini's thought signatures on tool calls), which must be sent back.
     return resp.choices[0].message.model_dump(exclude_none=True)

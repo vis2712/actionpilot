@@ -19,7 +19,8 @@ os.environ.update(
     QUEUE_BACKEND="background",  # run the agent in-process; no Redis needed
     EMAIL_BACKEND="console",
     WEBHOOK_SECRET="test-webhook-secret",
-    ROOT_PATH="",
+    MAX_RUNS_PER_USER_PER_DAY="0",  # no daily limits, except in the test that checks them
+    MAX_RUNS_PER_DAY="0",
 )
 
 

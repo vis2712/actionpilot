@@ -41,14 +41,15 @@ class TaskUpdate(BaseModel):
 async def list_tasks(
     user_id: User,
     status_filter: Annotated[Literal["open", "done", "all"], Query(alias="status")] = "all",
-    limit: int = 200,
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
 ):
     where = "WHERE t.owner_id = %s" + ("" if status_filter == "all" else " AND t.status = %s")
     params: list = [user_id] + ([] if status_filter == "all" else [status_filter])
     async with get_pool().connection() as conn:
         cur = await conn.execute(
-            f"{TASK_SQL} {where} ORDER BY t.status, t.due_date NULLS LAST, t.id DESC LIMIT %s",
-            (*params, min(limit, 500)),
+            # open tasks first (false sorts before true), soonest due date first
+            f"{TASK_SQL} {where} ORDER BY (t.status = 'done'), t.due_date NULLS LAST, t.id DESC LIMIT %s",
+            (*params, limit),
         )
         return await cur.fetchall()
 
@@ -84,6 +85,14 @@ async def update_task(task_id: int, body: TaskUpdate, user_id: User):
         if fields.get("status") == "done":  # no reminder needed for finished work
             await conn.execute(
                 "UPDATE reminders SET status = 'cancelled' WHERE task_id = %s AND status = 'scheduled'", (task_id,)
+            )
+        elif fields.get("status") == "open":
+            # Re-opened: bring back a reminder that hasn't come due yet. Its queued job is still waiting, and the
+            # worker only delivers reminders whose status is 'scheduled'.
+            await conn.execute(
+                """UPDATE reminders SET status = 'scheduled'
+                   WHERE task_id = %s AND status = 'cancelled' AND remind_at > now()""",
+                (task_id,),
             )
         return await _get(conn, task_id, user_id)
 

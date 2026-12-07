@@ -97,7 +97,9 @@ function NewMeeting({ onCreated }: { onCreated: (id: string) => void }) {
         follow-up email for you to approve.
       </p>
       <label>
-        Title <span className="muted">(optional)</span>
+        <span>
+          Title <span className="muted">(optional)</span>
+        </span>
         <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Weekly product sync" />
       </label>
       <div className="row">
@@ -106,7 +108,9 @@ function NewMeeting({ onCreated }: { onCreated: (id: string) => void }) {
           <input type="date" value={date} onChange={(e) => setDate(e.target.value)} required />
         </label>
         <label className="grow">
-          Participants' emails <span className="muted">(who may get the follow-up)</span>
+          <span>
+            Participants' emails <span className="muted">(who may get the follow-up)</span>
+          </span>
           <input
             value={participants}
             onChange={(e) => setParticipants(e.target.value)}
