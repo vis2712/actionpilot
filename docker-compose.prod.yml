@@ -1,0 +1,23 @@
+# Production overrides for a server shared with DocuMind (one AWS EC2 instance), on top of docker-compose.yml.
+# On the server, put this line in .env so every plain `docker compose` command uses both files:
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml
+#
+# DocuMind's Caddy is the server's only public door (ports 80 and 443, automatic HTTPS). It reaches the web container
+# over the shared "edge" network as actionpilot-web, so ActionPilot publishes no public port of its own. Only the web
+# container joins that network: the API, database and Redis stay on ActionPilot's private network.
+# DocuMind's docker-compose.prod.yml creates the network, so start DocuMind first. Any other reverse proxy on the
+# edge network works the same way.
+
+services:
+  web:
+    ports: !reset []
+    networks:
+      default:
+      edge:
+        aliases: [actionpilot-web] # unique on the shared network; plain "web" could clash with another app
+
+networks:
+  edge:
+    name: edge
+    external: true
